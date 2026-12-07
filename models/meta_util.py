@@ -9,9 +9,11 @@ import numpy as np
 import torch
 import torch.nn as nn
 from torch._utils import ExceptionWrapper
+from torch.nn import DataParallel
 
 from framework.loss_and_acc import get_loss_and_acc
-from utils.tensor_utils import to, zero_and_update, Timer
+from utils.tensor_utils import to, zero_and_update, Timer, AverageMeterDict
+import multiprocessing as mp
 
 
 def put_theta(model, theta):
@@ -55,9 +57,10 @@ def get_parameters(model):
     return parameters, states
 
 
-def put_parameters(model, param, state):
+def put_parameters(model, param, state=None):
     model = put_theta(model, param)
-    model = put_theta(model, state)
+    if state is not None:
+        model = put_theta(model, state)
     return model
 
 
@@ -150,14 +153,29 @@ def split_image_and_label(data, size, loo=False):
     for k, v in data.items():
         split_data = torch.split(v, size)
         if loo:  # meta_train, meta_test
-            res[0][k] = torch.cat([split_data[_] for _ in idx_sequence[:2]])
-            # res[1][k] = split_data[idx_sequence[-1]]
-            res[1][k] = torch.cat([split_data[_] for _ in idx_sequence[2:]])
+            try:
+                res[0][k] = torch.cat([split_data[_] for _ in idx_sequence[:2]])
+                # res[1][k] = split_data[idx_sequence[-1]]
+                res[1][k] = torch.cat([split_data[_] for _ in idx_sequence[2:]])
+            except Exception as e:
+                print("?")
         else:
             for i, d in enumerate(split_data):
                 res[i][k] = d
     return res
 
+
+def split_image_and_label_with_fixed_size(data, size, multiply_factors):
+    bs = data['x'].shape[0]
+    assert bs == sum(multiply_factors) * size
+
+    res = [{} for _ in range(len(multiply_factors))]
+    accumulated_factors = [0] + list(np.cumsum(multiply_factors))
+    for k, v in data.items():
+        split_data = torch.split(v, size)
+        for i in range(len(multiply_factors)):
+            res[i][k] = torch.cat(split_data[accumulated_factors[i]:accumulated_factors[i+1]])
+    return res
 
 def new_split_image_and_label(data, size, loo=False):
     n_domains = list(data.values())[0].shape[0] // size
@@ -210,24 +228,25 @@ def update_meta_model(meta_model, fast_param_list, optimizers, meta_lr=1):
     meta_params, meta_states = get_parameters(meta_model)
 
     optimizers.zero_grad()
-
+    #
     # update grad
     for k in meta_params.keys():
         new_v, old_v = 0, meta_params[k]
         for m in fast_param_list:
             new_v += m[0][k]
         new_v = new_v / len(fast_param_list)
-        meta_params[k].grad = ((old_v - new_v) / meta_lr).data
-
-    # update with original optimizers
+        new_v = new_v.to(old_v.device)
+        grad = ((old_v - new_v) / meta_lr)  # 不能用 .data 不然会内存泄露
+        meta_params[k].grad = grad
+        # meta_params[k].data = old_v.data - 0.05 * grad
+    #
+    # # update with original optimizers
     optimizers.step()
 
     # for k in meta_states.keys():
     #     new_v, old_v = 0, meta_states[k]
     #     for m in fast_param_list:
     #         new_v += m[1][k]
-    #         break
-    #     #new_v = new_v / len(fast_param_list)
     #     meta_states[k].data = new_v.data
 
 
@@ -303,22 +322,103 @@ class AveragedModel(nn.Module):
                 inner_loops = len(loader) if iters is None else iters
                 for i in range(inner_loops):
                     data_list = get_image_and_label(loader, [0, 1, 2], device=self.device)
-                    model.step(**data_list)
+                    model(**data_list)
         else:
             with torch.no_grad():
                 inner_loops = len(loader) if iters is None else iters
-                loader = iter(loader)
+                if not hasattr(loader, 'next'):
+                    loader = iter(loader)
                 for i in range(inner_loops):
-                    data_list = to(next(loader), self.device)
-                    model.step(**data_list)
+                    if hasattr(loader, 'next'):
+                        data_list = to(loader.next(), self.device)
+                    else:
+                        data_list = to(next(loader), self.device)
+                    model(**data_list)
 
         for bn_module in momenta.keys():
             bn_module.momentum = momenta[bn_module]
         model.train(was_training)
 
 
+class EnsembleModel():
+    def __init__(self):
+        self.cached_models = []
+        self.val_losses = []
+        self.run_model = None
+        self.num = 0
+
+    @torch.no_grad()
+    def update_model(self, model):
+        # params = [p.cpu() for p in model.parameters()]
+        params = [p.clone().cpu() for p in model.parameters()]
+        # params = list(model.parameters())
+        if self.run_model is None:
+            self.run_model = params
+        else:
+            # running average
+            for i, param in enumerate(self.run_model):
+                self.run_model[i] = (param * self.num + params[i]) / (self.num + 1)
+        self.num += 1
+
+    def update_loss(self, val_loss):
+        self.val_losses.append(val_loss)
+        self.cached_models.append(self.run_model)
+        self.run_model = None
+        self.num = 0
+
+    @torch.no_grad()
+    def add_model(self, model, val_loss):
+        params = [p.clone().cpu() for p in model.parameters()]
+        self.cached_models.append(params)
+        self.val_losses.append(val_loss)
+
+    def get_avg_model(self, model, loss_scale):
+        losses = np.array(self.val_losses)
+        inverse_losses = losses ** (-loss_scale)
+        weights = inverse_losses / inverse_losses.sum()
+
+        avg_model = copy.deepcopy(model)
+        for i, param in enumerate(avg_model.parameters()):
+            prev_params = 0
+            for j, m in enumerate(self.cached_models):
+                prev_params += m[i] * weights[j]
+            param.data = prev_params.data
+        return avg_model
+
+
+def noise_perturbate(models, noise_strength, affine=False):
+    noises = {}
+    for m in models:
+        for p in m.parameters():
+            if affine and len(p.shape) > 1:
+                if m in noises:
+                    noises[m][p] = None
+                else:
+                    noises[m] = {p: None}
+            nois = (torch.rand(p.size(), device=p.device) * 2. - 1.)
+            nois = nois / nois.norm() * p.norm() * noise_strength
+            sigma = torch.randn(p.size(), device=p.device) + 1
+            p.data.mul_(sigma).add_(nois)
+            if m not in noises:
+                noises[m] = {p: nois}
+            else:
+                noises[m][p] = nois
+    return noises
+
+
+def remove_noise(models, noises, affine=False):
+    for m in models:
+        for p in m.parameters():
+            if affine and len(p.shape) > 1:
+                continue
+            p.data.sub_(noises[m][p])
+
+
+import torch.nn.functional as F
+
+
 class ParallelUpdate(nn.Module):
-    def  __init__(self, module, meta_opt, meta_lr, devices, paths, tasks):
+    def __init__(self, module, meta_opt, meta_lr, devices, paths, tasks):
         super(ParallelUpdate, self).__init__()
         self.paths, self.tasks = paths, tasks
         self.module = module
@@ -328,10 +428,17 @@ class ParallelUpdate(nn.Module):
         self.fast_opts = [None] * len(devices)
         self.opts = [None] * len(devices)
         self.models = [None] * len(devices)
+        self.data_timer = Timer(name=f'Get-data', thresh=0.0)
+        self.learner_timer = Timer(name=f'Learning', thresh=3)
+        self.models, self.opts = self.replicate(self.fast_opts)
 
     def forward(self, data):
-        self.models, self.opts = self.replicate(self.fast_opts)
+        self.models, self.opts = self.replicate([None, None, None])
+
+        # noises = self.noise_perturbate(self.models, noise_strength=0.01)
         self.parallel_apply(self.models, self.opts, data, self.devices)
+        # self.remove_noise(self.models, noises)
+
         fast_params = self.gather(self.models)
         update_meta_model(self.module, fast_params, self.meta_opt, meta_lr=1)
 
@@ -342,41 +449,72 @@ class ParallelUpdate(nn.Module):
             models.append(fast_model), opts.append(fast_opt)
         return models, opts
 
+    def mask_perturbate(self, models, prob=0.01):
+        for m in models:
+            for p in m.parameters():
+                # random mask a filter
+                if len(p.size()) == 4:
+                    mask = torch.rand(p.size(0), 1, 1, 1).to(p.device)
+                    mask = mask.gt(prob).float()
+                    p.data.mul_(mask)
+                else:
+                    p.data.mul_(torch.rand(p.size()).to(p.device).gt(prob).float())
+
+    def perform_ascent_step(self):
+        pass
+
     def gather(self, models):
-        return [get_parameters(m.to(self.devices[0])) for m in models]
+        device = next(self.module.parameters()).device
+        return [get_parameters(m.to(device)) for m in models]
 
     def parallel_apply(self, models, opts, data_list, devices):
         results = {}
         lock = threading.Lock()
 
-        def _worker(i, model, opt, data, device):
-            try:
-                with torch.cuda.device(device):
-                    # with lock
-                    for j in range(self.tasks):
-                        with Timer(name=f'fetch data-{i}: ', thresh=1):
-                            for _ in range(1):
-                                batch_data = to(next(data), device)
-                                # try:
-                                #
-                                #     break
-                                # except Exception as e:
-                                #     print(f'Get data Error-{i} : Empty data')
-                                #     print(traceback.format_exc())
+        def two_loss(model, init_model, data):
+            out = model.step(**data)
+            loss1 = get_loss_and_acc(out)
+            logits = out['logits']
 
-                        with Timer(name=f'trajectory-learning-{i}', thresh=5):
-                            meta_train_data, meta_test_data = split_image_and_label(batch_data, size=64, loo=True)
-                            zero_and_update(opt, get_loss_and_acc(model.step(**meta_train_data)))
-                            zero_and_update(opt, get_loss_and_acc(model.step(**meta_test_data)))
-            except Exception:
+            with torch.no_grad():
+                init_out = init_model.step(**data)['logits']
+            T = 5
+            loss2 = F.kl_div(F.log_softmax(logits / T, dim=1), F.softmax(init_out / T, dim=1), reduction='batchmean')
+            return loss1 + loss2
+
+        def _worker(idx, model, opt, data_l, device):
+            try:
+                running_loss, running_corrects = AverageMeterDict(), AverageMeterDict()
+                # init_model = copy.deepcopy(model)
+                for i in range(self.tasks):
+                    batch_data = data_l.next()
+                    # batch_data = data_l[i]
+
+                    batch_data = to(batch_data, device)
+                    meta_train_data, meta_test_data = split_image_and_label(batch_data, size=64, loo=True)
+                    # zero_and_update(opt, (two_loss(model, init_model, meta_train_data)))
+                    # zero_and_update(opt, (two_loss(model, init_model, meta_test_data)))
+                    # noises = self.noise_perturbate([model], noise_strength=0.03)
+                    zero_and_update(opt, get_loss_and_acc(model.step(**meta_train_data), running_loss, running_corrects))
+                    zero_and_update(opt, get_loss_and_acc(model.step(**meta_test_data), running_loss, running_corrects))
+                    # self.remove_noise([model], noises)
+                # if idx == 0:
+                #     print(running_loss.get_average_dicts(), running_corrects.get_average_dicts())
+            except Exception as e:
+                print(e)
                 with lock:
                     results[i] = ExceptionWrapper(where="in replica {} on device {}".format(i, device))
 
-        threads = [threading.Thread(target=_worker, args=(i, module, opt, data, device))
-                   for i, (module, opt, data, device) in enumerate(zip(models, opts, data_list, devices))]
+        for j in range(1):
+            # with self.data_timer:
+            # data_s = [[d.next() for _ in range(self.tasks)] for d in data_list]
 
-        [t.start() for t in threads]
-        [t.join() for t in threads]
+            with self.learner_timer:
+                # [_worker(i, module, opt, data, device) for i, (module, opt, data, device) in enumerate(zip(models, opts, data_list, devices))]
+                threads = [threading.Thread(target=_worker, args=(i, module, opt, data, device)) for i, (module, opt, data, device)
+                           in enumerate(zip(models, opts, data_list, devices))]
+                [t.start() for t in threads]
+                [t.join() for t in threads]
 
         outputs = []
         for i in range(len(models)):
@@ -386,3 +524,30 @@ class ParallelUpdate(nn.Module):
                     output.reraise()
                 outputs.append(output)
         return outputs
+
+
+
+def reset_model(model):
+    momenta = {}
+    for module in model.modules():
+        if isinstance(module, torch.nn.modules.batchnorm._BatchNorm):
+            module.running_mean = torch.zeros_like(module.running_mean)
+            module.running_var = torch.ones_like(module.running_var)
+            momenta[module] = module.momentum
+
+    if not momenta:
+        return
+
+    was_training = model.training
+    model.train()
+    for module in momenta.keys():
+        module.momentum = None
+        module.num_batches_tracked *= 0
+    return momenta, was_training
+
+
+def recover_model(model, momenta, was_training):
+    for bn_module in momenta.keys():
+        bn_module.momentum = momenta[bn_module]
+    model.train(was_training)
+

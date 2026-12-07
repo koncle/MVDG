@@ -1,127 +1,11 @@
-import traceback
+from collections import defaultdict
 
+import torch
+
+from framework.registry import TrainFuncs, EvalFuncs
 from models.meta_util import *
-from framework.registry import TrainFuncs
+from utils.param_utils import ParamOperator, meta_learning_MAML, ascend_step, descend_step
 from utils.tensor_utils import AverageMeterDict, zero_and_update
-from queue import Queue
-from threading import Thread
-
-
-class CudaDataLoader:
-    """ Load data asynchronously from cpu to gpu """
-    # https://www.zhihu.com/question/307282137/answer/1560137140
-    def __init__(self, loader, id, device, queue_size=10):
-        self.device = device
-        self.queue_size = queue_size
-        self.loader = loader
-        self.id = id
-
-        self.load_stream = torch.cuda.Stream(device=device)
-        self.queue = Queue(maxsize=self.queue_size)
-
-        self.idx = 0
-        self.stop_flag = False
-        self.worker = Thread(target=self.load_loop)
-        self.worker.setDaemon(True)
-        self.worker.start()
-        self.lock = threading.Lock()
-
-        self.balanced = 0
-
-    def stop(self):
-        self.stop_flag = True
-
-    def load_loop(self):
-        # The loop that will load data into the queue in the background
-        torch.cuda.set_device(self.device)
-        while not self.stop_flag:
-            for i, sample in enumerate(self.loader):
-                if self.stop_flag:
-                    break
-                s = self.load_instance(sample)
-                try:
-                    self.queue.put(s, timeout=10)
-                    if self.balanced < 0:
-                        self.balanced += 1
-                        # print("I'm putting data, why timeout?")
-                except Exception as e:
-                    self.balanced += 1
-                    if self.balanced > 3:
-                        # print(traceback.format_exc())
-                        print('PPPPPut Timeout-{}, Queue is Full? : {}, Thread Terminated? : {}'.format(self.device, not self.queue.empty(), not self.worker.is_alive()))
-                        print('If it is in Evaluation, the process may be stuck and the code need to be re-runned.')
-                        raise Exception("Put data error")
-        while not self.queue.empty():
-            self.queue.get()
-            self.queue.task_done()
-        self.queue.join()
-        print('stops')
-
-    def load_instance(self, sample):
-        """ 将batch数据从CPU加载到GPU中 """
-        # with self.lock
-        if torch.is_tensor(sample):
-            with torch.cuda.stream(self.load_stream):
-                return sample.to(self.device, non_blocking=True)
-        elif sample is None or type(sample) == str:
-            return sample
-        elif isinstance(sample, dict):
-            return {k: self.load_instance(v) for k, v in sample.items()}
-        else:
-            return [self.load_instance(s) for s in sample]
-
-    def __iter__(self):
-        self.idx = 0
-        return self
-
-    def __next__(self):
-        if not self.worker.is_alive() and self.queue.empty():
-            self.idx = 0
-            self.queue.join()
-            self.worker.join()
-            print('Cuda : {}. Thread terminated'.format(self.id))
-            raise StopIteration
-        else:
-            out = None
-            for _ in range(4):
-                try:
-                    out = self.queue.get(timeout=10)
-                    self.queue.task_done()
-                    if self.balanced > 0:
-                        self.balanced -= 1
-                        # print("I'm {} getting data... Why Timeout?".format(self.device))
-                    self.idx += 1
-                    return out
-                except Exception as e:
-                    self.balanced -= 1
-                    if self.balanced < -3:
-                        # print(traceback.format_exc())
-                        print('GGGGGet Timeout-{}, Queue is Empty? : {}, Thread Terminated? : {}'.format(self.device, self.queue.empty(), not self.worker.is_alive()))
-                        print('If it is in Evaluation, the process may be stuck and the code need to be re-runned.')
-                        raise Exception("Get data error")
-            raise Exception("Get data error : {}. Don't know why...".format(out))
-
-    def next(self):
-        return self.__next__()
-
-    def __len__(self):
-        return len(self.loader)
-
-    @property
-    def sampler(self):
-        return self.loader.sampler
-
-    @property
-    def dataset(self):
-        return self.loader.dataset
-
-
-def get_data(data, i, device, random=True):
-    a = list(range(len(data)))
-    if random:
-        i = np.random.randint(len(data))
-    a.pop(i)
-    return get_image_and_label(data, a, device), get_image_and_label(data, [i, i], device)
 
 
 @TrainFuncs.register('mvrml')
@@ -129,70 +13,32 @@ def MVRML(meta_model, train_data, meta_lr, epoch, args, engine, mode):
     assert args.loader != 'standard'
     device, meta_optimizers = engine.device, engine.optimizers
     running_loss, running_corrects = AverageMeterDict(), AverageMeterDict()
-    meta_lr = meta_optimizers.param_groups[0]['lr'] / args.meta_lr_weight
+    meta_lr = meta_optimizers.param_groups[0]['lr'] / 50
 
     trajectory, length = args.trajectory, args.length
     print('Meta lr : {}, loops : {}, path : {}, length : {}'.format(meta_lr, len(train_data), trajectory, length))
 
-    iters = CudaDataLoader(train_data, id=1, device=device, queue_size=10)
-    # iters = train_data
+    iters = train_data
 
-    fast_opts = None if not hasattr(meta_model, 'fast_opts') else meta_model.fast_opts
+    fast_opts = None
     for it in range(len(train_data)):
         fast_models = []
         for i in range(trajectory):
             fast_model, fast_opts = init_network(meta_model, meta_lr, fast_opts, Adam=True, beta1=0.9, beta2=0.999)
             for j in range(length):
-                # if args.loader == 'original':
-                #     meta_train_data, meta_test_data = get_data(train_data, i, device, random=True)
-                # else:
-                meta_train_data, meta_test_data = split_image_and_label(to(next(iters), device), size=args.batch_size, loo=True)
+                data = iters.next()
+                data = to(data, device)
+                meta_train_data, meta_test_data = split_image_and_label(data, size=args.batch_size, loo=True)
 
                 zero_and_update(fast_opts, get_loss_and_acc(fast_model.step(**meta_train_data), running_loss, running_corrects))
                 zero_and_update(fast_opts, get_loss_and_acc(fast_model.step(**meta_test_data), running_loss, running_corrects))
             fast_models.append(get_parameters(fast_model))
         # print(it)
         update_meta_model(meta_model, fast_models, meta_optimizers, meta_lr=1)
-    meta_model.fast_opts = fast_opts
+    # meta_model.fast_opts = fast_opts
     # re-estimate BN
     # iters.stop()
     AveragedModel(start_epoch=0, device=device).update_bn(train_data, epoch, iters=len(train_data) // 2, model=meta_model)
-    return running_loss.get_average_dicts(), running_corrects.get_average_dicts()
-
-
-@TrainFuncs.register('mvrml_p')
-def MVRML_paralleled(meta_model, train_data, meta_lr, epoch, args, engine, mode):
-    assert args.loader == 'meta'
-    device, meta_optimizers = engine.device, engine.optimizers
-    running_loss, running_corrects = AverageMeterDict(), AverageMeterDict()
-    meta_lr = meta_optimizers.param_groups[0]['lr'] / args.meta_lr_weight
-    domains, inner_loops = len(train_data), len(train_data)
-
-    trajectory, length = args.trajectory, args.length
-    print('Meta lr : {}, loops : {}, trajectory : {}, length : {}'.format(meta_lr, inner_loops, trajectory, length))
-    devices = [int(args.gpu) + i for i in range(0, trajectory)]
-    paralleled_devices = devices[:trajectory]
-
-    # fast_opts = None if not hasattr(meta_model, 'fast_opts') else meta_model.fast_opts
-    if not hasattr(engine, 'loaders'):
-        engine.loaders = [iter(CudaDataLoader(engine.get_loaders()[0][0], i, 'cuda:{}'.format(paralleled_devices[i]), queue_size=5)) for i in range(trajectory)]
-        # engine.loaders = [(engine.get_loaders()[0][0]) for i in range(trajectory)]
-        engine.paralleled_meta_model = ParallelUpdate(meta_model, meta_optimizers, meta_lr, paralleled_devices, trajectory, length)
-
-    for it in range(inner_loops):
-        try:
-            engine.paralleled_meta_model(engine.loaders)
-        except Exception as e:
-            print(traceback.format_exc())
-            print('Shared Memory Error/Deadlock may occurs. If this error still appears, try re-running the code from current checkpoint '
-                  'and lower the number of workers! Upgrade pytorch version may also helps!')
-            [l.stop() for l in engine.loaders]
-            engine.loaders = [iter(CudaDataLoader(engine.get_loaders()[0][0], i, 'cuda:{}'.format(paralleled_devices[i]), queue_size=5)) for i in range(trajectory)]
-
-    AveragedModel(start_epoch=0, device=device).update_bn(engine.loaders[0], epoch, iters=inner_loops // 2, model=meta_model)
-    if epoch == args.num_epoch - 1:
-        [l.stop() for l in engine.loaders]
-
     return running_loss.get_average_dicts(), running_corrects.get_average_dicts()
 
 
@@ -245,6 +91,125 @@ def MVRML_content(meta_model, train_data, meta_lr, epoch, args, engine, mode):
     AveragedModel(start_epoch=0, device=device).update_bn(train_data, epoch, iters=len(train_data) // 2, model=meta_model)
     return running_loss.get_average_dicts(), running_corrects.get_average_dicts()
 
+
+class MVRMLWrapper():
+    def __init__(self, params, baseopt=None, outer_lr=0.1, length=3, trajectories=3, use_sgd=True):
+        super(MVRMLWrapper, self).__init__()
+        self.base_optimizer = baseopt
+        self.cur_step = 0
+        self.update_step = length * trajectories
+        self.outer_lr = outer_lr
+        self.trajectories = trajectories
+        self.length = length
+        self.state = defaultdict()
+        self.use_sgd = use_sgd
+        if use_sgd:
+            self.opt = torch.optim.SGD(params, lr=self.outer_lr, weight_decay=5e-4)
+
+    def clear_state(self):
+        # https://github.com/pytorch/pytorch/issues/32021#issuecomment-573920701
+        for group in self.base_optimizer.param_groups:
+            group.update(self.base_optimizer.defaults)
+
+    def clear(self):
+        self.state = {}
+
+    def recover_weights(self, prefix=0):
+        for group in self.base_optimizer.param_groups:
+            for p in group["params"]:
+                if p.grad is None: continue
+                p.data = self.state[p]['old_p' + str(prefix)].data.clone()
+
+    def save_weights(self, prefix=0):
+        for group in self.base_optimizer.param_groups:
+            for p in group["params"]:
+                if p.grad is None: continue
+                if p not in self.state:
+                    self.state[p] = {}
+                self.state[p]["old_p" + str(prefix)] = p.data.clone()
+
+    def update(self, meta_update=True):
+        trajectories = self.trajectories
+        outer_lr = self.outer_lr
+        for group in self.base_optimizer.param_groups:
+            for p in group["params"]:
+                if p.grad is None: continue
+                target_weights = sum([self.state[p]["old_p" + str(prefix)] for prefix in range(1, trajectories + 1)]) / trajectories
+                if self.use_sgd:
+                    p.grad = (p - target_weights)
+                else:
+                    p.data = (p - (p - target_weights) * outer_lr).data
+        if self.use_sgd and meta_update:
+            self.opt.step()
+
+    def eval(self):
+        self.save_weights(prefix='eval')
+        self.recover_weights(prefix=0)
+
+    def train(self):
+        if len(self.base_optimizer.state) > 0:
+            self.recover_weights(prefix='eval')
+
+    @torch.no_grad()
+    def step(self, force=False, meta_update=True):
+        self.cur_step += 1
+
+        if self.cur_step == 1:
+            self.save_weights(0)
+
+        # update inner loop
+        self.base_optimizer.step()
+
+        if self.cur_step % self.length == 0:
+            self.save_weights(self.cur_step // self.length)  # 1, 2, 3
+            self.recover_weights()
+
+        # update slow weights
+        if self.cur_step == self.update_step or force:
+            self.cur_step = 0
+            self.update(meta_update)
+
+
+@TrainFuncs.register('mvrml_replicated')
+def MVRML_rep(meta_model, train_data, meta_lr, epoch, args, engine, mode):
+    assert args.loader != 'standard'
+    device, meta_optimizers = engine.device, engine.optimizers
+    running_loss, running_corrects = AverageMeterDict(), AverageMeterDict()
+    meta_lr = meta_optimizers.param_groups[0]['lr'] / 50
+
+    trajectory, length = args.trajectory, args.length
+    print('Meta lr : {}, loops : {}, path : {}, length : {}'.format(meta_lr, len(train_data), trajectory, length))
+
+    iters = train_data
+
+    if not hasattr(engine, 'ensemble_model'):
+        ensemble_model = EnsembleModel()
+        engine.ensemble_model = ensemble_model
+        print('Init models')
+    adam_opt = torch.optim.Adam(meta_model.parameters(), lr=1e-3, weight_decay=5e-4)
+    wrapper = MVRMLWrapper(meta_model.parameters(), baseopt=adam_opt, outer_lr=0.05, length=length * 2, trajectories=trajectory)
+
+    for it in range(len(train_data)):
+        for i in range(trajectory):
+            for j in range(length):
+                data = iters.next()
+                data = to(data, device)
+                meta_train_data, meta_test_data = split_image_and_label(data, size=args.batch_size, loo=True)
+
+                meta_train_out = meta_model.step(**meta_train_data)
+                meta_train_loss = get_loss_and_acc(meta_train_out, running_loss, running_corrects)
+                adam_opt.zero_grad()
+                meta_train_loss.backward()
+                wrapper.step(meta_update=False)
+
+                meta_test_out = meta_model.step(**meta_test_data)
+                meta_test_loss = get_loss_and_acc(meta_test_out, running_loss, running_corrects)
+                adam_opt.zero_grad()
+                meta_test_loss.backward()
+                wrapper.step(meta_update=False)
+        meta_optimizers.step()
+    AveragedModel(start_epoch=0, device=device).update_bn(train_data, epoch, iters=len(train_data) // 2, model=meta_model)
+    return running_loss.get_average_dicts(), running_corrects.get_average_dicts()
 
 
 @EvalFuncs.register('mvrml_content')

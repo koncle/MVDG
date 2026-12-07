@@ -56,7 +56,7 @@ def to_numpy(tensor):
             return tensor.detach().cpu().numpy()
 
 
-def cat(tensors, axis=0):
+def cat(tensors: object, axis: object = 0) -> object:
     res = []
     for t in tensors:
         if t is None:
@@ -112,10 +112,21 @@ class AverageMeter(object):
         # self.l.append(val)
         return self
 
+    def sync(self):
+        v = [self.sum, self.count]
+        v_tensor = torch.tensor(v).float().cuda()
+        torch.distributed.all_reduce(v_tensor, op=torch.distributed.ReduceOp.SUM)
+        self.sum, self.count = v_tensor.tolist()
+        self.avg = self.sum / self.count
+
 
 class AverageMeterDict(object):
     def __init__(self):
         self.dict = {}
+
+    def reset(self):
+        for k, v in self.dict.items():
+            v.reset()
 
     def update(self, name, val, n=1):
         if name not in self.dict:
@@ -141,6 +152,10 @@ class AverageMeterDict(object):
             strs.append('{}: {:.4f}'.format(k, v))
         strs = '{' + ', '.join(strs) + '} '
         print(strs, end=end)
+
+    def sync(self):
+        for k, v in self.dict.items():
+            v.sync()
 
 
 """
@@ -183,6 +198,12 @@ class Timer(object):
         self.duration = 0
         self.thresh=thresh
         self.name = name
+        self.avg_time = 0
+        self.avged_num = 0
+
+    # get average time
+    def get_avg_time(self):
+        return self.avg_time
 
     def restart(self):
         self.duration = self.start_time = time.time()
@@ -206,12 +227,16 @@ class Timer(object):
 
         if duration is None:
             duration = self.duration
-        return '{} Time {:^.0f} h, {:^.0f} m, {:^.4f} s'.format(self.name, *sec2time(duration))
+        return '{} Current Time {:^.0f} h, {:^.0f} m, {:^.4f} s;  Avg Time {:^.0f} h, {:^.0f} m, {:^.4f} s'.format(
+            self.name, *sec2time(duration), *sec2time(self.avg_time))
 
     def __enter__(self):
         self.restart()
 
     def __exit__(self, exc_type, exc_val, exc_tb):
         self.duration = self.stop()
+        # moving average duration
+        self.avg_time = (self.avg_time * self.avged_num + self.duration) / (self.avged_num + 1)
+        self.avged_num += 1
         if self.verbose and self.duration > self.thresh:
             print(self.get_formatted_duration())

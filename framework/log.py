@@ -2,14 +2,17 @@ import time
 from pathlib import Path
 import numpy as np
 import re
-from tensorboardX import SummaryWriter
+try:
+    from torch.utils.tensorboard import SummaryWriter
+except:
+    from tensorboardX import SummaryWriter
 import os
 
 from framework.registry import Datasets
 
 
 class MyLogger:
-    def __init__(self, args, root, target_domain, enable_tensorboard=True,
+    def __init__(self, args, root, target_domain, enable_tensorboard=False,
                  source_train_path='source_train.txt', source_eval_path='source_eval.txt', target_test_path='target_test.txt'):
         self.args = args
         root = Path(root)
@@ -73,6 +76,10 @@ class MyLogger:
             else:
                 self.writer.add_scalar(parent + '{}/{}'.format(self.target_domain, k), v, iter)
         self.writer.flush()
+
+    def close(self):
+        if hasattr(self, 'writer'):
+            self.writer.close()
 
 
 def generate_many_exp(path):
@@ -225,11 +232,49 @@ def read_acc(folder):
         get_last_mean_acc(domain_acc_list, first_keys)
 
 
+def read_all_acc(folder, dataset, times=3):
+    folder = Path(folder)
+    domains = Datasets[dataset].Domains
+    all_accs = []
+    for t in range(times):
+        domain_acc_list = []
+        for d in domains:
+            first_keys = ['test'] + ['EMA{}'.format(i) for i in range(5)]
+            p = folder / (d + str(t)) / 'target_test.txt'
+            with open(p, 'r') as f:
+                lines = f.readlines()
+            lines = [l for l in lines if '[' == l[0]]
+
+            line = lines[-2]
+            line = line[line.index('Acc'):]
+            ensemble_accs = re.findall('main: (\d\.\d+)', line)
+            ensemble_accs = [float(e) for e in ensemble_accs] # m
+            domain_acc_list.append(ensemble_accs)
+        all_accs.append(domain_acc_list)
+    all_accs = np.array(all_accs)  # t x d x m
+
+    all_accs = all_accs.transpose(2, 0, 1)  # m x t x d
+    mean = np.mean(all_accs, 1) * 100 # m x d
+    std = np.std(all_accs, 1) * 100 # m x d
+
+    print('-' * 20 + 'Mean' + '-' * 20)
+    for m, s in zip(mean, std):
+        for d, mm, ss in zip(domains, m, s):
+            print('{} : {:.2f}+-{:.2f}'.format(d, mm, ss))
+        print('Mean : {:.2f}+-{:.2f}'.format(m.mean(), s.mean()))
+        print()
+
+
 if __name__ == '__main__':
-    domains = Datasets['MDN'].Domains
+    domains = Datasets['VLCS'].Domains
     # for f in Path('/data/zj/PycharmProjects/TTA/NEW').iterdir():
     #     if 'test' not in str(f.absolute()):
     #         generate_exp(f, domains, times=5, type='last', )
-    # for folder in Path('/data/zj/PycharmProjects/DomainAdaptation/script/FOMAML_New').iterdir():
+    # for folder in Path('/data/zj/PycharmProjects/MVDG/MVRML_Correct').iterdir():
+    #     print(folder)
     #     delete(folder)
-    generate_exp('/data/zj/PycharmProjects/TTA/AdaBN/meta_norm_MDN', domains, times=3, type='all')
+    # generate_exp('/data/zj/PycharmProjects/TTA/AdaBN/meta_norm_MDN', domains, times=3, type='all')
+    # read_all_acc('/data/zj/PycharmProjects/MVDG/Very_New_MVDG/mvrml_content_ensemble_Test_VLCS', 'VLCS')
+    # read_all_acc('/data/zj/PycharmProjects/MVDG/Very_New_MVDG/mvrml_content_ensemble_Test', 'PACS')
+    dataset = 'OH'
+    read_all_acc('/data/zj/PycharmProjects/MVDG/Very_New_MVDG/mvrml_LaWA_{}_avg_CKPT'.format(dataset), dataset, 3)

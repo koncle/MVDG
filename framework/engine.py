@@ -1,8 +1,10 @@
 import os
 import random
+import time
 
 import torch
 import numpy as np
+from torch.nn.parallel import DistributedDataParallel
 from torch.optim import SGD, Adam
 import torch.nn as nn
 from tqdm import tqdm
@@ -10,6 +12,7 @@ from pathlib import Path
 from framework.log import MyLogger
 from utils.net_size import get_net_size
 from framework.registry import Models, Datasets, Schedulers, TrainFuncs, EvalFuncs
+import torch.distributed as dist
 
 
 def extract_parameters(model, lr):
@@ -53,6 +56,7 @@ def get_optimizers(model, args):
             optimizer = Adam(params, lr=init_lr, betas=(args.beta1, args.beta2), weight_decay=5e-4)  # , amsgrad=True)
         else:
             raise Exception("Unknown optimizer : {}".format(args.optimizer))
+    print('using optimizer', args.optimizer)
     return optimizer
 
 
@@ -79,30 +83,43 @@ class GenericEngine(object):
         self.args = args
         self.time = time
         self.args.time = time
+        self.rank = dist.get_rank() if args.distributed else 0
+        if args.distributed:
+            self.args.gpu = self.rank
 
         self.path = Path(args.save_path)
-        print(f'Save path : {self.path.absolute()}')
+        if self.rank == 0:
+            print(f'Save path : {self.path.absolute()}')
         self.path.mkdir(exist_ok=True)
         (self.path / 'models').mkdir(exist_ok=True)
 
-        self.device = torch.device("cuda:" + str(args.gpu) if torch.cuda.is_available() else "cpu")
+        gpu = self.rank if args.distributed else args.gpu
+        self.device = torch.device("cuda:" + str(gpu) if torch.cuda.is_available() else "cpu") #  p
         data_config = Datasets[args.dataset](args)
         self.num_classes = data_config.NumClasses
-        self.model = Models[args.model](num_classes=self.num_classes, pretrained=True, args=args).to(self.device)
+        self.model = Models[args.model](num_classes=self.num_classes, pretrained=True, args=args)
         (self.source_train, self.source_val, self.target_test), self.target_domain = self.get_loaders()
         self.optimizers = get_optimizers(self.model, args)
         self.num_epoch, self.schedulers = get_scheduler(args, self.optimizers)
         self.logger = MyLogger(args, self.path, '_'.join(self.target_domain))
 
+        if args.distributed:
+            # torch.nn.SyncBatchNorm.convert_sync_batchnorm(self.model)
+            self.model = nn.parallel.DistributedDataParallel(self.model.cuda(), device_ids=[self.rank])
+        else:
+            self.model = self.model.to(self.device)
+
         self.global_parameters = {}
 
         if len(args.load_path) > 0:
             self.load_model(args.load_path)
-        print(get_net_size(self.model))
+        if self.rank == 0:
+            print(get_net_size(self.model))
 
-    def get_loaders(self):
+    def get_loaders(self, loader_name='normal_loader'):
         data_config = Datasets[self.args.dataset](self.args)
-        return data_config.get_loaders(self.model.get_aug_funcs() if hasattr(self.model, 'get_aug_funcs') else None), data_config.target_domains
+        return data_config.get_loaders(self.model.get_aug_funcs() if hasattr(self.model, 'get_aug_funcs') else None,
+                                       loader_name=loader_name), data_config.target_domains
 
     def set_seed(self, seed=None):
         if seed is not None:
@@ -120,37 +137,51 @@ class GenericEngine(object):
         if self.args.do_train:
             for epoch in tqdm(range(self.num_epoch)):
                 lr = self.optimizers[0].param_groups[0]['lr'] if isinstance(self.optimizers, (list, tuple)) else self.optimizers.param_groups[0]['lr']
-                print('Epoch: {}/{}, Lr: {:.6f}'.format(epoch, self.num_epoch - 1, lr))
-                print('Temporary Best Accuracy is {:.4f} ({:.4f} at Epoch {})'.format(test_acc, best_acc, best_epoch))
+                if self.rank == 0:
+                    print('Epoch: {}/{}, Lr: {:.6f}'.format(epoch, self.num_epoch - 1, lr))
+                    print('Temporary Best Accuracy is {:.4f} ({:.4f} at Epoch {})'.format(test_acc, best_acc, best_epoch))
 
                 (loss_dict, acc_dict) = TrainFuncs[self.args.train](self.model, self.source_train, lr, epoch, self.args, self, mode='train')
-                self.logger.log('train', epoch, loss_dict, acc_dict)
+                if self.rank == 0:
+                    self.logger.log('train', epoch, loss_dict, acc_dict)
 
                 if epoch % self.args.eval_step == 0:
                     acc, (loss_dict, acc_dict) = EvalFuncs[self.args.eval](self.model, self.source_val, lr, epoch, self.args, self, mode='eval')
-                    self.logger.log('eval', epoch, loss_dict, acc_dict)
+                    if self.rank == 0:
+                        self.logger.log('eval', epoch, loss_dict, acc_dict)
 
                     acc_, (loss_dict, acc_dict) = EvalFuncs[self.args.eval](self.model, self.target_test, lr, epoch, self.args, self, mode='test')
-                    self.logger.log('test', epoch, loss_dict, acc_dict)
+                    if self.rank == 0:
+                        self.logger.log('test', epoch, loss_dict, acc_dict)
 
                 if epoch > 0 and epoch % self.args.save_step == 0 and epoch >= self.args.start_save_epoch:
-                    self.save_model(f'{epoch}.pt')
+                    if self.rank == 0:
+                        self.save_model(f'{epoch}.pt')
 
-                if acc >= best_acc:
+                if acc >= best_acc and self.rank==0:
                     best_acc, test_acc, best_epoch = acc, acc_, epoch
                     self.save_model('model_best.pt')
 
                 self.schedulers.step()
 
-            if self.args.save_last:
+            if self.args.save_last and self.rank==0:
                 self.save_model('model_last.pt')
+
+        if self.args.distributed:
+            time.sleep(3)
 
         if self.args.test_with_eval:
             print('Test with source validation set!!!')
             test_acc = self.test(best_epoch, best_acc, loader=self.source_val)
         else:
             test_acc = self.test(best_epoch, best_acc, loader=self.target_test)
-        self.save_global_parameters()
+        if self.rank == 0:
+            self.save_global_parameters()
+
+        from dataloader.DataSets import CudaDataLoader
+        if isinstance(self.source_train, CudaDataLoader):
+            [d.stop() for d in (self.source_train, self.source_val, self.target_test)]
+        self.logger.close()
         return test_acc
 
     def save_model(self, name='model_best.pt'):
@@ -161,10 +192,15 @@ class GenericEngine(object):
         torch.save(save_dict, os.path.join(self.path, 'models', name))
 
     def load_model(self, path=None):
+        model = self.model
+        if isinstance(self.model, DistributedDataParallel):
+            model = self.model.module
+        else:
+            model = self.model
         if path is None:
             path = os.path.join(self.path, 'models', "model_best.pt")
         if os.path.exists(path):
-            m = self.model.load_pretrained(path, absolute=True)
+            m = model.load_pretrained(path, absolute=True)
             if 'opt' in m:
                 try:
                     ret1 = self.optimizers.load_state_dict(m['opt'])
@@ -173,16 +209,30 @@ class GenericEngine(object):
                 print('Load optimizer from {}'.format(path), ret1)
         else:
             print('Model in {}, Not found !!!!'.format(path))
-        return self.model
+        return model
 
     def test(self, best_epoch=0, best_acc=0, loader=None):
         lr = self.optimizers[0].param_groups[0]['lr'] if isinstance(self.optimizers, (list, tuple)) else self.optimizers.param_groups[0]['lr']
         self.load_model()
         self.model = self.model.to(self.device)
-        test_acc, (loss_dict, acc_dict) = EvalFuncs[self.args.eval](self.model, loader, lr, best_epoch, self.args, self, mode='test')
-        self.logger.log_best(best_epoch, best_acc, loss_dict, acc_dict)
+        test_acc, (loss_dict, acc_dict) = EvalFuncs[self.args.eval](self.model, loader, lr, best_epoch, self.args, self, mode='final_test')
+        if self.rank == 0:
+            self.logger.log_best(best_epoch, best_acc, loss_dict, acc_dict)
         return test_acc
 
     def save_global_parameters(self):
         for k, v in self.global_parameters.items():
             np.save(self.target_domain[0]+'-'+k, v)
+
+    def close(self):
+        # prevent that the time to exit takes too long ( worker_num x interval)
+        # https://github.com/pytorch/data/issues/701
+        from dataloader.DataSets import CudaDataLoader
+        torch.utils.data._utils.MP_STATUS_CHECK_INTERVAL = 1
+        # for loader in (self.source_train, self.source_val, self.target_test):
+        #     if isinstance(loader, CudaDataLoader):
+        #         loader.stop()
+        #         loader.loader._shutdown_workers()
+        #     else:
+        #         loader._shutdown_workers()
+        del self.source_train, self.source_val, self.target_test

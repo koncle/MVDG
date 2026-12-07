@@ -34,7 +34,7 @@ class ERM(nn.Module):
 
         keys = list(state.keys())
         if 'module' in keys[0]:
-            state = {k.replace('module', 'backbone'): state[k] for k in keys}
+            state = {k.replace('module.', ''): state[k] for k in keys}
 
         if 'resnet' in keys[len(keys)//2]:
             state = {k.replace('resnet', 'backbone'): state[k] for k in keys}
@@ -71,5 +71,5 @@ class ERM(nn.Module):
             'main': {'loss_type': 'ce', 'acc_type': 'acc', 'pred': final_logits, 'target': label, },
             # 'WC' : {'acc_type': 'worst', 'pred': final_logits, 'target': label, },
             'logits': final_logits,
-            'out' : [l4.mean((2,3))]
+            'out': [l4.mean((2, 3))]
         }

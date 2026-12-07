@@ -1,18 +1,18 @@
 #!/bin/bash
 
-python ../main.py \
+python main.py \
   --data-root='/data/DataSets/' \
   --dataset='PACS' \
-  --save-path='mvrml' \
+  --save-path='output/mvrml_PACS_res18' \
   --do-train=False \
   --gpu=0 \
   \
   --MVP \
   --MVP-bs 32 \
-  --batch-size=16 \
+  --batch-size=32 \
   --model='erm' \
   \
-  --eval='mvp' \
+  --eval='camvp' \
   --exp-num -2 \
   --start-time=0 \
   --times=3
