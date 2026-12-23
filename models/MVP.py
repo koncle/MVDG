@@ -85,7 +85,7 @@ def camvp_pred(logits, feats, model, aug_data, test_label, thresh=0.7, view_thre
                                        torch.cat([aug_origin_feats[:, None], feats2],  dim=1), dim=-1)[:, :, None]
         # print(dist.mean())
         mask = dist > 0.7
-        mask = aug_conf > view_thresh
+        # mask = aug_conf > view_thresh
 
         # Bug fix: when every view of a sample falls below the threshold the
         # mask is all-zero, so the original code computed 0/0 -> NaN and
